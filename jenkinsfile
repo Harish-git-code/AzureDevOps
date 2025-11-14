@@ -1,0 +1,90 @@
+pipeline {
+  agent any
+
+  environment {
+    SSH_CREDENTIALS_ID = 'deploy-ssh-key'   // SSH credential in Jenkins
+    GIT_CREDENTIALS = 'github-token'        // optional
+    DEPLOY_USER = 'ubuntu'
+    BACKEND_HOST = "${env.BACKEND_HOST}"    // set in pipeline config or use Terraform output
+    WEB_HOST     = "${env.WEB_HOST}"
+    DB_HOST      = "${env.DB_HOST}"
+    DB_SA_PASS_CRED = 'db-sa-pass'          // secret text ID
+    BACKEND_SERVICE_NAME = 'backend'        // systemd unit name
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+      }
+    }
+
+    stage('Build Backend') {
+      when { expression { fileExists('backend') } }
+      steps {
+        dir('backend') {
+          sh 'dotnet restore'
+          sh 'dotnet publish -c Release -o publish'
+        }
+        stash includes: 'backend/publish/**', name: 'backend-artifact'
+      }
+    }
+
+    stage('Build Frontend') {
+      when { expression { fileExists('webapp/package.json') } }
+      steps {
+        dir('webapp') {
+          sh 'npm ci'
+          sh 'npm run build'
+        }
+        stash includes: 'webapp/build/**', name: 'frontend-artifact'
+      }
+    }
+
+    stage('Deploy Backend') {
+      when { expression { fileExists('backend') } }
+      steps {
+        sshagent (credentials: [SSH_CREDENTIALS_ID]) {
+          unstash 'backend-artifact'
+          sh """
+            scp -o StrictHostKeyChecking=no -r backend/publish/* ${DEPLOY_USER}@${BACKEND_HOST}:/opt/backend/
+            ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${BACKEND_HOST} \\
+              'sudo systemctl stop ${BACKEND_SERVICE_NAME} || true && sudo cp -r /opt/backend/* /opt/backend_prev/ || true && sudo systemctl start ${BACKEND_SERVICE_NAME}'
+          """
+        }
+      }
+    }
+
+    stage('Deploy Frontend') {
+      when { expression { fileExists('webapp/package.json') } }
+      steps {
+        sshagent (credentials: [SSH_CREDENTIALS_ID]) {
+          unstash 'frontend-artifact'
+          sh """
+            scp -o StrictHostKeyChecking=no -r webapp/build/* ${DEPLOY_USER}@${WEB_HOST}:/var/www/html/
+          """
+        }
+      }
+    }
+
+    stage('DB Migration') {
+      when { expression { fileExists('db/schema.sql') } }
+      steps {
+        sshagent (credentials: [SSH_CREDENTIALS_ID]) {
+          withCredentials([string(credentialsId: DB_SA_PASS_CRED, variable: 'DBPASS')]) {
+            sh """
+              scp -o StrictHostKeyChecking=no db/schema.sql ${DEPLOY_USER}@${DB_HOST}:/tmp/schema.sql
+              ssh -o StrictHostKeyChecking=no ${DEPLOY_USER}@${DB_HOST} \\
+                "docker exec -i sqlserver /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P '$DBPASS' -i /tmp/schema.sql"
+            """
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    success { echo "Deployment completed" }
+    failure { echo "Deployment failed — check logs" }
+  }
+}
